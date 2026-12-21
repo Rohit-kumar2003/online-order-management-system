@@ -1,0 +1,23 @@
+# Environment & secrets
+.env
+*.env
+
+# Python / Django
+__pycache__/
+*.pyc
+venv/
+.venv/
+staticfiles/
+
+# Node / React
+node_modules/
+dist/
+
+# Docker local data
+pgdata/
+mongodata/
+redisdata/
+
+# OS / IDE
+.DS_Store
+.vscode/
