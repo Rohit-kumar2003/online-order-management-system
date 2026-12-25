@@ -21,3 +21,5 @@ redisdata/
 # OS / IDE
 .DS_Store
 .vscode/
+
+.postman
