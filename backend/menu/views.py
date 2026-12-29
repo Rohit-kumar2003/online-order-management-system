@@ -38,6 +38,7 @@ class PublicMenuView(APIView):
     
     def get(self, request):
         table_token = request.query_params.get("table_token")
+        restaurant_id = request.query_params.get("restaurant_id")
         category = request.query_params.get("category")
         search = request.query_params.get("q")
         
@@ -59,7 +60,10 @@ class PublicMenuView(APIView):
             table_info = {"table_code": table.table_code, "table_token":str(table.qr_token)}
         
         else:
-            restaurant = Restaurant.objects.first()
+            if restaurant_id:
+                restaurant = Restaurant.objects.filter(id=restaurant_id).first()
+            else:
+                restaurant = Restaurant.objects.first()
             if not restaurant:
                 return Response(
                     {"error":{"code":"NO_RESTAURANT", "message":"Restaurant not configured"}},
@@ -84,7 +88,11 @@ class PublicMenuView(APIView):
         
         return Response(
             {
-                "restaurant":{"id": str(restaurant.id), "name":restaurant.name},
+                "restaurant":{
+                    "id": str(restaurant.id), 
+                    "name":restaurant.name,
+                    "gst_rate": float(restaurant.gst_rate or 0),
+                    },
                 "table":table_info,
                 "items":items
             }
@@ -94,27 +102,29 @@ class AdminMenuCreateView(APIView):
     permission_classes = [IsAuthenticated]
     
     def post(self,request):
-        serializer = MenuItemSerializer(data=request.data)
+        data = request.data.copy()
+        if hasattr(request.user, "restaurant_id") and request.user.restaurant_id:
+            data["restaurant_id"] = str(request.user.restaurant_id)
+        else:
+            return Response(
+                {
+                    "error":"No restaurant is linked to this staff account."
+                },status=status.HTTP_403_FORBIDDEN
+            )
+        serializer = MenuItemSerializer(data=data)
         serializer.is_valid(raise_exception=True)
-        data = _to_bson_safe(serializer.validated_data)
+        doc = _to_bson_safe(serializer.validated_data)
         
-        # data["restaurant_id"] = str(data["restaurant_id"])
-        # data["base_price"] = float(data["base_price"])
-        # for group in data.get("customizations", []):
-        #     for opt in group.get("option", []):
-        #         if "price_delta" in opt:
-        #             opt["price_data"] = float(opt["price_delta"])
+        doc["is_active"] = True
+        doc["schema_version"] = 1
+        doc["updated_at"] = datetime.now(timezone.utc).isoformat()
         
-        data["is_active"] = True
-        data["schema_version"] = 1
-        data["update_at"] = datetime.now(timezone.utc).isoformat()
+        result = menu_collection.insert_one(doc)
+        invalidate_menu_caches(doc["restaurant_id"])
         
-        result = menu_collection.insert_one(data)
-        invalidate_menu_caches(data["restaurant_id"])
-        
-        data["id"] = str(result.inserted_id)
-        data.pop("_id",None) 
-        return Response(data, status=status.HTTP_201_CREATED)
+        doc["id"] = str(result.inserted_id)
+        doc.pop("_id",None) 
+        return Response(doc, status=status.HTTP_201_CREATED)
 
 class AdminMenuDetailsView(APIView):
     permission_classes = [IsAuthenticated]
@@ -136,7 +146,17 @@ class AdminMenuDetailsView(APIView):
         updates = dict(request.data)
         if "base_price" in updates:
             updates["base_price"] = float(updates["base_price"])
-        updates["update_at"] = datetime.now(timezone.utc).isoformat()
+        if "variants" in updates and isinstance(updates["variants"], list):
+            updates["variants"] =[
+                {
+                    "label": str(v.get("label","")).strip(),
+                    "price": float(v.get("price", 0)),
+                }
+                for v in updates["variants"]
+                if v.get("label") and v.get("price") is not None
+            ]
+        
+        updates["updated_at"] = datetime.now(timezone.utc).isoformat()
         
         menu_collection.update_one({"_id": oid}, {"$set":updates})
         invalidate_menu_caches(existing["restaurant_id"])
@@ -158,7 +178,7 @@ class AdminMenuDetailsView(APIView):
         
         menu_collection.update_one(
             {"_id": oid},
-            {"$set":{"is_active":False, "Update_at":datetime.now(timezone.utc).isoformat()}}
+            {"$set":{"is_active":False, "updated_at":datetime.now(timezone.utc).isoformat()}}
         )
         
         invalidate_menu_caches(existing["restaurant_id"])

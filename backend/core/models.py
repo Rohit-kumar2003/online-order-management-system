@@ -15,7 +15,7 @@ class Restaurant(models.Model):
         default=Decimal("5.00"),
         help_text="Total GST percentage (e.g., 5.00, 12.00, 18.00, 0.00)",
     )
-    created_id = models.DateTimeField(auto_now_add=True)
+    created_at = models.DateTimeField(auto_now_add=True)
     
     def __str__(self):
         return self.name

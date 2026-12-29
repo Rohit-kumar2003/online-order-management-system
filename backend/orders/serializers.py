@@ -8,6 +8,7 @@ from .models import (
 
 class OrderItemInputSerializer(serializers.Serializer):
     mongo_item_id = serializers.CharField(max_length=64)
+    variant = serializers.CharField(required=False, allow_null=True, allow_blank=True)
     quantity = serializers.IntegerField(min_value=1, max_value=50)
     
     select_customizations = serializers.ListField(
@@ -17,8 +18,9 @@ class OrderItemInputSerializer(serializers.Serializer):
 class CreateOrderSerializer(serializers.Serializer):
     restaurant_id = serializers.UUIDField()
     table_id = serializers.UUIDField(required=False, allow_null=True)
+    table_code = serializers.CharField(max_length=20, required=False, allow_blank=True)
     order_mode = serializers.ChoiceField(
-        choices=Order.OrderMode.choices, default=Order.PaymentMethod.ONLINE
+        choices=Order.OrderMode.choices, default=Order.OrderMode.DINE_IN
     )
     payment_method=serializers.ChoiceField(
         choices=Order.PaymentMethod.choices, default=Order.PaymentMethod.ONLINE
@@ -30,6 +32,11 @@ class CreateOrderSerializer(serializers.Serializer):
         max_length=100, required=False, allow_blank=True, default=""
     )
     items = OrderItemInputSerializer(many=True, allow_empty=False)
+    
+    def validate(self, attrs):
+        if not attrs.get("table_id") and attrs.get("order_mode") == Order.OrderMode.DINE_IN:
+            attrs["order_mode"] = Order.OrderMode.TAKEAWAY
+        return attrs
     
 class OrderItemsOutputSerializer(serializers.ModelSerializer):
     class Meta:
@@ -52,12 +59,15 @@ class BillOutputSerializer(serializers.ModelSerializer):
 class OrderOutputSerializer(serializers.ModelSerializer):
     items = OrderItemsOutputSerializer(many=True, read_only=True)
     bill = BillOutputSerializer(read_only=True)
-    
+    table_id = serializers.UUIDField(required=False, allow_null=True)
+    table_code = serializers.CharField(source="table.table_code", read_only=True, allow_null=True)
     class Meta:
         model = Order
         fields = [
             "id",
             "orders_number",
+            "table_id",
+            "table_code",
             "status",
             "order_mode",
             "Payment_method",
@@ -115,4 +125,4 @@ class DiningTableSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "qr_token", "qr_url"]
     
     def get_qr_url(self, obj):
-        return f"http://localhost:5173/menu?table={obj.qr_token}"
+        return f"http://10.220.2.55:5173/menu?table={obj.qr_token}"

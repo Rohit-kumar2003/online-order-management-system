@@ -146,9 +146,23 @@ class AdminOrderStatusUpdateView(APIView):
         serializer = OrderStatusUpdateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         
+        new_status = serializer.validated_data["status"]
+        
+        if new_status == Order.Status.CANCELLED:
+            if not (request.user.is_staff or request.user.is_superuser):
+                return Response(
+                    {
+                        "error":{
+                            "code":"FORBIDDEN",
+                            "message":"Only admin can cancel orders.",
+                        }
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+        
         try:
             updated_order = update_order_status(
-                order, serializer.validated_data["status"]
+                order, new_status
             )
         except ValueError as exc:
             return Response(
@@ -214,25 +228,63 @@ class PublicBillView(APIView):
 
 class AdminDiningTableListCreateView(APIView):
     permission_classes = [IsAuthenticated]
-    
+
     def get(self, request):
-        restaurant_id = request.query_params.get("restaurant_id")
-        queryset = DiningTable.objects.all().order_by("table_code")
-        if restaurant_id:
-            queryset = queryset.filter(restaurant_id=restaurant_id)
-        return Response(
-            DiningTableSerializer(queryset, many=True).data,
-            status=status.HTTP_200_OK,
-        )
-    
+        tables = DiningTable.objects.filter(
+            restaurant_id=request.user.restaurant_id
+        ).order_by("table_code")
+        serializer = DiningTableSerializer(tables, many=True)
+        return Response(serializer.data)
+
     def post(self, request):
-        serializer = DiningTableSerializer(data=request.data)
+        data = request.data.copy()
+        if not getattr(request.user, "restaurant_id", None):
+            return Response(
+                {"error": "No restaurant is linked to this account."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        data["restaurant"] = str(request.user.restaurant_id)
+
+        serializer = DiningTableSerializer(data=data)
         serializer.is_valid(raise_exception=True)
-        table = serializer.save()
-        return Response(
-            DiningTableSerializer(table).data,
-            status=status.HTTP_201_CREATED,
-        )
+        serializer.save()
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+    
+class AdminDiningTableDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request, table_id):
+        table = DiningTable.objects.filter(
+            id=table_id,
+            restaurant_id=request.user.restaurant_id,
+        ).first()
+        if not table:
+            return Response(
+                {
+                    "error": {
+                        "code": "TABLE_NOT_FOUND",
+                        "message": "Table not found.",
+                    }
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        is_active = request.data.get("is_active")
+        if is_active is not None:
+            if not isinstance(is_active, bool):
+                return Response(
+                    {
+                        "error": {
+                            "code": "INVALID_FIELD",
+                            "message": "is_active must be a boolean.",
+                        }
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            table.is_active = is_active
+            table.save(update_fields=["is_active"])
+
+        return Response(DiningTableSerializer(table).data, status=status.HTTP_200_OK)
 
 class ResolveTableQRView(APIView):
     permission_classes = [AllowAny]
@@ -269,7 +321,7 @@ class AdminTableQRImageView(APIView):
                 }, status=status.HTTP_404_NOT_FOUND,
             )
             
-        qr_url = f"http://localhost:5173/menu?table={table.qr_token}"
+        qr_url = f"http://10.220.2.55:5173/menu?table={table.qr_token}"
         
         img = qrcode.make(qr_url)
         buffer = io.BytesIO()
@@ -362,16 +414,6 @@ class VerifyPaymentView(APIView):
             return Response(
                 {
                     "error":{"code":"VERIFICATION_FAILED", "message":str(exc)}
-                }, status=status.HTTP_400_BAD_REQUEST,
-            )
-        try:
-            payment = verify_razorpay_payment(
-                order, rzp_order_id, rzp_payment_id, rzp_signature
-            )
-        except Exception as exc:
-            return Response(
-                {
-                    "error":{"code":"VERIFICATON_FAILED", "message":str(exc)}
                 }, status=status.HTTP_400_BAD_REQUEST,
             )
         

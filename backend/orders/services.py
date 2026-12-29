@@ -49,19 +49,34 @@ def _calculate_item_price_and_snapshot(item_input: dict, restaurant_id_str: str)
         oid = ObjectId(raw_id)
     except InvalidId:
         raise ValueError(f"Invalid menu item ID: {raw_id}")
-    
+
     doc = menu_collection.find_one(
-        {"_id":oid, "restaurant_id": restaurant_id_str, "is_active": True}
+        {"_id": oid, "restaurant_id": restaurant_id_str, "is_active": True}
     )
     if not doc:
         raise ValueError(f"Menu item not found or inactive: {raw_id}")
     if not doc.get("is_in_stock", False):
         raise ValueError(f"'{doc['name']}' is currently out of stock.")
-    
+
+    # Variant (Half / Full) pricing check
+    variant_label = (item_input.get("variant") or "").strip()
+    display_name = doc["name"]
     base_price = Decimal(str(doc["base_price"]))
+
+    if variant_label:
+        variants = doc.get("variants") or []
+        matched = next(
+            (v for v in variants if str(v.get("label", "")).strip().lower() == variant_label.lower()),
+            None,
+        )
+        if not matched:
+            raise ValueError(f"Invalid variant '{variant_label}' for '{doc['name']}'.")
+        base_price = Decimal(str(matched["price"]))
+        display_name = f"{doc['name']} ({matched['label']})"
+
     addon_total = Decimal("0.00")
     normalized_customizations = []
-    
+
     allowed_map = {}
     for group in doc.get("customization", []):
         g_name = group["group"]
@@ -74,35 +89,40 @@ def _calculate_item_price_and_snapshot(item_input: dict, restaurant_id_str: str)
         opt_name = sel.get("option")
         if g_name not in allowed_map or opt_name not in allowed_map[g_name]:
             raise ValueError(f"Invalid customization '{g_name}: {opt_name}' for '{doc['name']}'.")
-        
+
         delta = allowed_map[g_name][opt_name]
         addon_total += delta
         normalized_customizations.append({
-            "group":g_name,
+            "group": g_name,
             "option": opt_name,
             "price_delta": str(_quantize_money(delta)),
         })
+
     unit_price = _quantize_money(base_price + addon_total)
     quantity = item_input["quantity"]
     line_total = _quantize_money(unit_price * quantity)
-    
+
     return {
-        "mongo_items_id":raw_id,
-        "item_name_id": doc["name"],
+        "mongo_items_id": raw_id,
+        "item_name_id": display_name,
         "unit_price_snapshot": unit_price,
         "quantity": quantity,
         "customization_snapshot": normalized_customizations,
-        "line_total": line_total, 
+        "line_total": line_total,
     }
+
 
 def create_order_atomic(validated_data: dict, idempotency_key: str) -> tuple[Order, bool]:
     existing = Order.objects.filter(idempotency_key=idempotency_key).prefetch_related("items").first()
     if existing:
         return existing, False
-    
+
     restaurant = Restaurant.objects.get(id=validated_data["restaurant_id"])
     restaurant_id_str = str(restaurant.id)
-    
+
+    order_mode = validated_data.get("order_mode", Order.OrderMode.DINE_IN)
+    raw_table_code = (validated_data.get("table_code") or "").strip()
+
     table = None
     if validated_data.get("table_id"):
         table = DiningTable.objects.filter(
@@ -110,43 +130,53 @@ def create_order_atomic(validated_data: dict, idempotency_key: str) -> tuple[Ord
         ).first()
         if not table:
             raise ValueError("Invalid or inactive table for this restaurant.")
-        
+    elif raw_table_code and raw_table_code.lower() != "counter" and order_mode != Order.OrderMode.TAKEAWAY:
+        table = DiningTable.objects.filter(
+            table_code=raw_table_code, restaurant=restaurant, is_active=True
+        ).first()
+        if not table:
+            raise ValueError(f"Invalid or inactive table '{raw_table_code}' for this restaurant.")
+
+    # Agar koi table attach nahi hai toh order_mode automatically TAKEAWAY
+    if not table:
+        order_mode = Order.OrderMode.TAKEAWAY
+
     prepared_items = [
         _calculate_item_price_and_snapshot(item, restaurant_id_str)
         for item in validated_data["items"]
     ]
-    
+
     gst_percentage = restaurant.gst_rate
     gst_multiplier = gst_percentage / Decimal("100")
-    
+
     subtotal = _quantize_money(sum((i["line_total"] for i in prepared_items), Decimal("0.00")))
     tax_amount = _quantize_money(subtotal * gst_multiplier)
     total_amount = _quantize_money(subtotal + tax_amount)
-    
+
     half_rate = _quantize_money(gst_percentage / Decimal("2"))
     half_tax = _quantize_money(tax_amount / Decimal("2"))
-    
+
     tax_breakdown = [
-        {"name":"CGST", "rate":str(half_rate), "amount": str(half_tax)},
-        {"name":"SGST", "rate":str(half_rate), "amount": str(tax_amount - half_tax)},
+        {"name": "CGST", "rate": str(half_rate), "amount": str(half_tax)},
+        {"name": "SGST", "rate": str(half_rate), "amount": str(tax_amount - half_tax)},
     ]
-    
+
     payment_method = validated_data.get("payment_method", Order.PaymentMethod.ONLINE)
     initial_status = (
         Order.Status.AWAITING_CASH
         if payment_method == Order.PaymentMethod.CASH_COUNTER
         else Order.Status.PAYMENT_PENDING
     )
-    
+
     with transaction.atomic():
         orders_number = generate_order_number(restaurant)
         order = Order.objects.create(
-            restaurant = restaurant,
-            orders_number = orders_number,
-            table = table,
-            order_mode = validated_data.get("order_mode", Order.OrderMode.DINE_IN),
-            customer_phone = validated_data.get("customer_phone", ""),
-            customer_name = validated_data.get("customer_name", ""),
+            restaurant=restaurant,
+            orders_number=orders_number,
+            table=table,
+            order_mode=order_mode,
+            customer_phone=validated_data.get("customer_phone", ""),
+            customer_name=validated_data.get("customer_name", ""),
             Payment_method=payment_method,
             status=initial_status,
             idempotency_key=idempotency_key,
@@ -157,7 +187,7 @@ def create_order_atomic(validated_data: dict, idempotency_key: str) -> tuple[Ord
         OrderItems.objects.bulk_create([
             OrderItems(order=order, **item_data) for item_data in prepared_items
         ])
-        
+
         Bill.objects.create(
             order=order,
             tax_breakdown_snapshot=tax_breakdown,
@@ -342,7 +372,7 @@ def verify_razorpay_payment(
     if not config:
         raise ValueError("Razorpay is not configured for this restaurant.")
     
-    client = razorpay.Client(auth=(config.api_key, config.api_secret))
+    client = razorpay.Client(auth=(config.api_key, decrypt_secret(config.api_secret)))
     
     client.utility.verify_payment_signature(
         {

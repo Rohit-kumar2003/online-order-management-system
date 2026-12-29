@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 from datetime import timedelta
+from corsheaders.defaults import default_headers
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -32,6 +33,8 @@ DEBUG = os.getenv("DJANGO_DEBUG", "True") == "True"
 ALLOWED_HOSTS = [
     "127.0.0.1",
     "localhost",
+    "10.220.2.55",
+    "*",
 ]
 
 
@@ -53,6 +56,7 @@ INSTALLED_APPS = [
     "core",
     "orders",
     "menu",
+    "accounts",
 ]
 
 MIDDLEWARE = [
@@ -68,8 +72,18 @@ MIDDLEWARE = [
 
 CORS_ALLOWED_ORIGINS=[
     "http://localhost:5173",
-    "http://127.0.0.1:5173"
+    "http://127.0.0.1:5173",
+    "http://10.220.2.55:5173",
+
 ]
+
+CORS_ALLOW_HEADERS = [
+    *default_headers,
+    "idempotency-key",
+    "Idempotency-key"
+]
+
+AUTH_USER_MODEL = "accounts.User"
 
 ROOT_URLCONF = 'config.urls'
 
@@ -101,7 +115,7 @@ DATABASES = {
         'USER': os.getenv("POSTGRES_USER"),
         'PASSWORD': os.getenv("POSTGRES_PASSWORD"),
         'HOST': os.getenv("POSTGRES_HOST", "127.0.0.1"),
-        'POST': os.getenv("POSTGRES_PORT", "5432"),
+        'PORT': os.getenv("POSTGRES_PORT", "5432"),
     }
 }
 
@@ -159,7 +173,7 @@ REST_FRAMEWORK = {
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES":(
-        "rest_framework.permissions.IsAuthenticated"
+        "rest_framework.permissions.IsAuthenticated",
     ),
 }
 
@@ -170,6 +184,8 @@ PAYMENT_SECRET_ENCRYPTION_KEY = os.getenv("PAYMENT_SECRET_ENCRYPTION_KEY")
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(hours=2),
     "REFRESH_TOKEN_LIFETIME":timedelta(days=7),
+    "ROTATE_REFRESH_TOKEN": True,
+    "BLACKLIST_AFTER_ROTATION": False,
 }
 
 REDIS_HOST = os.getenv("REDIS_HOST", "127.0.0.1")

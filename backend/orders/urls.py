@@ -12,6 +12,7 @@ from .views import (
     AdminAnalyticsView,
     VerifyPaymentView,
     InitiatePaymentView,
+    AdminDiningTableDetailView,
     )
 
 urlpatterns = [
@@ -26,5 +27,6 @@ urlpatterns = [
     path("admin/tables/<uuid:table_id>/qr-image/", AdminTableQRImageView.as_view(), name="admin-table-qr-image"),
     path("admin/analytics/", AdminAnalyticsView.as_view(), name="admin-analytics" ),
     path("orders/<uuid:order_id>/pay/initiate/",InitiatePaymentView.as_view(), name="initiate-payment"),
-    path("orders/<uuid:order_id>/pay/verify/",VerifyPaymentView.as_view(), name="verify-payment")
+    path("orders/<uuid:order_id>/pay/verify/",VerifyPaymentView.as_view(), name="verify-payment"),
+    path("admin/tables/<uuid:table_id>/", AdminDiningTableDetailView.as_view(), name="admin-table-detail")
 ]
