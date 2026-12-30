@@ -334,7 +334,7 @@ class AdminTableQRImageView(APIView):
                 }, status=status.HTTP_404_NOT_FOUND,
             )
         base_url = settings.FRONTEND_BASE_URL.rstrip("/")
-        qr_url = f"{base_url}/menu?table={table.qr_token}"
+        qr_url = f"https://online-order-management-system.vercel.app/menu?table={table.qr_token}"
         
         img = qrcode.make(qr_url)
         buffer = io.BytesIO()
