@@ -68,3 +68,13 @@ export const updateMenuItem = async (itemId, payload) => {
   });
   return response.data;
 };
+
+export const initiateOnlinePayment = async (orderId) => {
+  const res = await apiClient.post(`/orders/${orderId}/pay/initiate/`);
+  return res.data;
+}
+
+export const verifyOnlinePayment = async (orderId, payload) => {
+  const res = await apiClient.post(`/orders/${orderId}/pay/verify/`, payload);
+  return res.data;
+}

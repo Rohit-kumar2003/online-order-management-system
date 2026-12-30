@@ -14,6 +14,9 @@ const CartDrawer = ({
   canToggleOrderMode = false,
   onOrderModeChange,
   gstRate = 0,
+  paymentMethod = "CASH_COUNTER",
+  onPaymentMethodChange,
+  onlinePaymentEnabled = false,
 }) => {
   if (!isOpen) return null;
 
@@ -24,8 +27,12 @@ const CartDrawer = ({
     (sum, item) => sum + getPrice(item) * item.quantity,
     0
   );
-  const gst = Number(((subtotal * Number(gstRate)) / 100). toFixed(2)); // 5% GST
-  const total = Number((subtotal + gst) .toFixed(2));
+  const gst = Number(((subtotal * Number(gstRate)) / 100).toFixed(2));
+  const total = Number((subtotal + gst).toFixed(2));
+
+  const effectivePaymentMethod = onlinePaymentEnabled
+    ? paymentMethod
+    : "CASH_COUNTER";
 
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs">
@@ -179,12 +186,48 @@ const CartDrawer = ({
               />
             </div>
 
-            <div className="mb-3 px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800">
-              Payment Mode:{" "}
-              <span className="font-semibold">
-                Cash at Counter{isTakeaway ? " (Pickup Order)" : ""}
-              </span>
-            </div>
+            {/* Payment Method: Online enabled ho tabhi toggle dikhao, warna hide karke sirf Cash dikhao */}
+            {onlinePaymentEnabled ? (
+              <div className="mb-3">
+                <p className="text-xs font-semibold text-gray-700 mb-1.5">
+                  Payment Method
+                </p>
+                <div className="flex bg-gray-100 p-1 rounded-xl gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPaymentMethodChange &&
+                      onPaymentMethodChange("CASH_COUNTER")
+                    }
+                    className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition cursor-pointer ${
+                      effectivePaymentMethod === "CASH_COUNTER"
+                        ? "bg-amber-600 text-white shadow-sm"
+                        : "text-gray-600 hover:text-gray-900"
+                    }`}
+                  >
+                    Cash at Counter
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPaymentMethodChange &&
+                      onPaymentMethodChange("ONLINE")
+                    }
+                    className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition cursor-pointer ${
+                      effectivePaymentMethod === "ONLINE"
+                        ? "bg-green-600 text-white shadow-sm"
+                        : "text-gray-600 hover:text-gray-900"
+                    }`}
+                  >
+                    Pay Online (UPI / Card)
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="mb-3 px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800 font-medium text-center">
+                Payment Mode: Cash at Counter
+              </div>
+            )}
 
             <button
               onClick={onPlaceOrder}
@@ -197,6 +240,8 @@ const CartDrawer = ({
             >
               {isSubmitting
                 ? "Placing Order..."
+                : effectivePaymentMethod === "ONLINE"
+                ? `Pay ₹${total} Online`
                 : isTakeaway
                 ? `Place Takeaway Order • ₹${total}`
                 : `Place Order • ₹${total}`}

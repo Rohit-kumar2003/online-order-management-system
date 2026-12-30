@@ -7,7 +7,13 @@ import CartBar from "../components/CartBar";
 import CartDrawer from "../components/CartDrawer";
 import OrderSuccessModal from "../components/OrderSuccessModal";
 
-import { fetchMenu, createOrder, resolveTableByToken } from "../api/menuApi";
+import { 
+  fetchMenu, 
+  createOrder, 
+  resolveTableByToken,
+  initiateOnlinePayment,
+  verifyOnlinePayment, 
+} from "../api/menuApi";
 
 const getCartKey = (itemId, variantLabel) =>
   variantLabel ? `${itemId}::${variantLabel}` : `${itemId}`;
@@ -20,6 +26,7 @@ const MenuPage = () => {
     name: "",
     tableNumber: "",
     gstRate: 0,
+    onlinePaymentEnabled: false,
   });
   const [menuItems, setMenuItems] = useState([]);
   const [categories, setCategories] = useState(["All"]);
@@ -35,6 +42,7 @@ const MenuPage = () => {
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
   const [orderMode, setOrderMode] = useState(qrToken ? "DINE_IN" : "TAKEAWAY")
+  const [paymentMethod, setPaymentMethod] = useState("CASH_COUNTER");
 
   const [tableInfo, setTableInfo] = useState({
     tableId: null,
@@ -72,6 +80,7 @@ const MenuPage = () => {
             name: data.restaurant_name || "Restaurant",
             tableNumber: data.table_code || "",
             gstRate: Number(data.restaurant?.gst_rate ?? 0),
+            onlinePaymentEnabled: Boolean(data.online_payment_enabled),
           });
         } else {
           const data = await fetchMenu();
@@ -90,6 +99,8 @@ const MenuPage = () => {
           setRestaurantInfo({
             name: data.restaurant?.name || "Menu",
             tableNumber: "Counter",
+            gstRate: Number(data.restaurant?.gst_rate ?? 0),
+            onlinePaymentEnabled: Boolean(data.restaurant?.online_payment_enabled)
           });
 
           const uniqueCats = [
@@ -133,8 +144,9 @@ const MenuPage = () => {
         if (restName) {
           setRestaurantInfo((prev) => ({
             name: restName,
-            tableNumber:
-              data.table?.table_code || data.table_number || prev.tableNumber,
+            tableNumber: data.table?.table_code || data.table_number || prev.tableNumber,
+            gstRate: Number(data.restaurant?.gst_rate ?? prev.gstRate ?? 0),
+            onlinePaymentEnabled: Boolean(data.restaurant?.online_payment_enabled ?? prev.onlinePaymentEnabled),
           }));
         }
 
@@ -153,6 +165,12 @@ const MenuPage = () => {
 
     loadMenu();
   }, [qrToken, tableInfo.restaurantId]);
+
+  useEffect(() => {
+    if (!restaurantInfo.onlinePaymentEnabled && paymentMethod === "ONLINE"){
+      setPaymentMethod("CASH_METHOD");
+    }
+  }, [restaurantInfo.onlinePaymentEnabled, paymentMethod])
 
   const getQuantity = (itemId, variantLabel = null) =>
     cart[getCartKey(itemId, variantLabel)] || 0;
@@ -216,8 +234,8 @@ const MenuPage = () => {
         restaurant_id: tableInfo.restaurantId,
         table_id: orderMode === "DINE_IN" ? tableInfo.tableId || null : null,
         table_code: orderMode === "DINE_IN" ? tableInfo.tableCode || "" : "Counter",
-        order_mode: tableInfo.tableId ? "DINE_IN" : "TAKEAWAY",
-        payment_method: "CASH_COUNTER",
+        order_mode: tableInfo.tableId ? orderMode : "TAKEAWAY",
+        payment_method: paymentMethod,
         customer_name: customerName.trim(),
         customer_phone: customerPhone,
         items: cartItems.map((item) => ({
@@ -227,20 +245,80 @@ const MenuPage = () => {
         })),
       };
 
-      const res = await createOrder(payload);
-      console.log("Order Created:", res);
+      const order = await createOrder(payload);
 
-      setCart({});
-      setCustomerName("");
-      setCustomerPhone("");
-      setIsCartOpen(false);
-      setPlaceOrder(res);
-      showToast(
-        `Order ${res.order_number || res.orders_number || ""} placed! Pay cash at the counter.`
-      );
+      // Flow A: Cash at Counter
+      if (paymentMethod === "CASH_COUNTER") {
+        setCart({});
+        setCustomerName("");
+        setCustomerPhone("");
+        setIsCartOpen(false);
+        setPlaceOrder(order);
+        showToast(
+          `Order ${order.order_number || order.orders_number || ""} placed! Pay cash at the counter.`
+        );
+        return;
+      }
+
+      // Flow B: Online Payment (Razorpay)
+      if (!window.Razorpay) {
+        showToast("Payment SDK load nahi hua. Page refresh karke try karo.");
+        return;
+      }
+
+      const initData = await initiateOnlinePayment(order.id);
+
+      const options = {
+        key: initData.razorpay_key_id,
+        amount: initData.amount_in_paise,
+        currency: initData.currency || "INR",
+        name: restaurantInfo.name || "Restaurant",
+        description: `Order #${initData.orders_number}`,
+        order_id: initData.razorpay_order_id,
+        prefill: {
+          name: customerName.trim(),
+          contact: customerPhone,
+        },
+        theme: {
+          color: "#ea580c",
+        },
+        handler: async (response) => {
+          try {
+            const verifyRes = await verifyOnlinePayment(order.id, {
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+            });
+
+            setCart({});
+            setCustomerName("");
+            setCustomerPhone("");
+            setIsCartOpen(false);
+            setPlaceOrder({
+              ...order,
+              status: verifyRes.order_status || "CONFIRMED",
+            });
+            showToast("Payment successful! Order confirmed.");
+          } catch (verifyErr) {
+            console.error("Verification failed:", verifyErr);
+            showToast("Payment verify nahi ho paya. Staff se contact karo.");
+          }
+        },
+        modal: {
+          ondismiss: () => {
+            showToast("Payment cancel ho gaya. Aap dobara try kar sakte ho.");
+          },
+        },
+      };
+
+      const rzp = new window.Razorpay(options);
+      rzp.open();
     } catch (err) {
-      console.error("Order failed:", err);
-      showToast("Order place nahi ho paya. Dobara try karo.");
+      console.error("Order/Payment failed:", err);
+      const msg =
+        err.response?.data?.error?.message ||
+        "Order ya payment start nahi ho paya. Dobara try karo.";
+      showToast(msg);
     } finally {
       setIsSubmitting(false);
     }
@@ -338,6 +416,9 @@ const MenuPage = () => {
         canToggleOrderMode={Boolean(tableInfo.tableId)}
         onOrderModeChange={setOrderMode}
         gstRate={restaurantInfo.gstRate}
+        paymentMethod={paymentMethod}
+        onPaymentMethodChange={setPaymentMethod}
+        onlinePaymentEnabled={restaurantInfo.onlinePaymentEnabled}
         />
 
       <OrderSuccessModal

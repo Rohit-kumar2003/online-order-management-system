@@ -5,17 +5,17 @@ import {
   updateOrderStatus,
   confirmCashPayment,
 } from "../api/orderApi";
+import apiClient from "../api/client";
 import { logoutStaff } from "../api/authApi";
 import StaffOrderCard from "../components/StaffOrderCard";
 import MenuManagement from "../components/MenuManagement";
 import TableManagement from "../components/TableManagement";
 import SettingsManagement from "../components/SettingsManagement";
+import AnalyticsTab from "../components/AnalyticsTab";
 
 const FILTER_TABS = [
   { key: "ALL", label: "All Active" },
   { key: "AWAITING_CASH", label: "Awaiting Cash" },
-  { key: "PREPARING", label: "Preparing" },
-  { key: "READY", label: "Ready" },
   { key: "COMPLETED", label: "Completed" },
   { key: "CANCELLED", label: "Cancelled" },
 ];
@@ -26,16 +26,51 @@ const MODE_FILTERS = [
   { key: "TAKEAWAY", label: "Takeaway" },
 ];
 
+// API base URL se WebSocket base URL banana (e.g. http://10.220.2.55:8000/api/v1 -> ws://10.220.2.55:8000)
+const getWsBaseUrl = () => {
+  if (import.meta.env.VITE_WS_BASE_URL) {
+    return import.meta.env.VITE_WS_BASE_URL;
+  }
+  const parsed = new URL(import.meta.env.VITE_WS_BASE_URL);
+  const protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${parsed.host}`;
+};
+
 const KitchenDashboard = () => {
   const [orders, setOrders] = useState([]);
-  const [activeTab, setActiveTab] = useState("ALL");
-  const [modeFilter, setModeFilter] = useState("ALL");
+  // Refresh ke baad state maintain rakhne ke liye localStorage se initialize
+  const [activeTab, setActiveTab] = useState(
+    () => localStorage.getItem("kitchen_active_tab") || "ALL"
+  );
+  const [modeFilter, setModeFilter] = useState(
+    () => localStorage.getItem("kitchen_mode_filter") || "ALL"
+  );
+  const [section, setSection] = useState(
+    () => localStorage.getItem("kitchen_section") || "ORDERS"
+  );
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [updatingId, setUpdatingId] = useState(null);
-  const [section, setSection] = useState("ORDERS"); // Default: Live Orders
+
+  // Backend se dynamic restaurantId & WS connection status
+  const [restaurantId, setRestaurantId] = useState("");
+  const [wsConnected, setWsConnected] = useState(false);
 
   const navigate = useNavigate();
+
+  // State change hone par localStorage mein save karo
+  useEffect(() => {
+    localStorage.setItem("kitchen_section", section);
+  }, [section]);
+
+  useEffect(() => {
+    localStorage.setItem("kitchen_active_tab", activeTab);
+  }, [activeTab]);
+
+  useEffect(() => {
+    localStorage.setItem("kitchen_mode_filter", modeFilter);
+  }, [modeFilter]);
 
   const loadOrders = useCallback(async (showSpinner = false) => {
     try {
@@ -51,14 +86,81 @@ const KitchenDashboard = () => {
     }
   }, []);
 
+  // 1. Initial orders load + backend se restaurantId fetch
   useEffect(() => {
-    const initialLoad = setTimeout(() => loadOrders(true), 0);
-    const interval = setInterval(() => loadOrders(false), 10000); // 10s auto-refresh
-    return () => {
-      clearTimeout(initialLoad);
-      clearInterval(interval);
+    loadOrders(true);
+
+    const loadRestaurantId = async () => {
+      try {
+        const res = await apiClient.get("/admin/settings/");
+        if (res.data?.id) {
+          setRestaurantId(res.data.id);
+        }
+      } catch (err) {
+        console.error("Failed to fetch restaurant info for WebSocket:", err);
+      }
     };
+
+    loadRestaurantId();
   }, [loadOrders]);
+
+  // 2. Real-time WebSocket connection (with auto-reconnect)
+  useEffect(() => {
+    if (!restaurantId) return;
+
+    let ws;
+    let reconnectTimer;
+    let isUnmounted = false;
+
+    const connectWebSocket = () => {
+      const wsUrl = `${getWsBaseUrl()}/ws/admin/orders/${restaurantId}/`;
+      ws = new WebSocket(wsUrl);
+
+      ws.onopen = () => {
+        if (!isUnmounted) setWsConnected(true);
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          const incomingOrder = data.order;
+          if (!incomingOrder) return;
+
+          setOrders((prev) => {
+            const exists = prev.some((o) => o.id === incomingOrder.id);
+            if (exists) {
+              return prev.map((o) =>
+                o.id === incomingOrder.id ? { ...o, ...incomingOrder } : o
+              );
+            }
+            return [incomingOrder, ...prev];
+          });
+        } catch (parseErr) {
+          console.error("Failed to parse WebSocket message:", parseErr);
+        }
+      };
+
+      ws.onclose = () => {
+        if (!isUnmounted) {
+          setWsConnected(false);
+          reconnectTimer = setTimeout(connectWebSocket, 3000); // 3s auto-reconnect
+        }
+      };
+
+      ws.onerror = (err) => {
+        console.error("WebSocket error:", err);
+        ws.close();
+      };
+    };
+
+    connectWebSocket();
+
+    return () => {
+      isUnmounted = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) ws.close();
+    };
+  }, [restaurantId]);
 
   const handleStatusChange = async (orderId, newStatus) => {
     try {
@@ -71,7 +173,15 @@ const KitchenDashboard = () => {
           : await updateOrderStatus(orderId, newStatus);
 
       setOrders((prev) =>
-        prev.map((o) => (o.id === orderId ? { ...o, ...updated } : o))
+        prev.map((o) => {
+          if (o.id !== orderId) return o;
+          return {
+            ...o,
+            ...updated,
+            // confirmCashPayment 'status: CAPTURED' aur 'order_status: CONFIRMED' bhejta hai
+            status: updated.order_status || updated.status || o.status,
+          };
+        })
       );
     } catch (err) {
       console.error("Status update failed:", err);
@@ -97,6 +207,9 @@ const KitchenDashboard = () => {
   });
 
   const handleLogout = () => {
+    localStorage.removeItem("kitchen_section");
+    localStorage.removeItem("kitchen_active_tab");
+    localStorage.removeItem("kitchen_mode_filter");
     logoutStaff();
     navigate("/login", { replace: true });
   };
@@ -110,8 +223,17 @@ const KitchenDashboard = () => {
             <h1 className="text-xl font-bold text-gray-900">
               Kitchen & Staff Dashboard
             </h1>
-            <p className="text-xs text-gray-500">
-              Auto-refreshes every 10 seconds
+            <p className="text-xs flex items-center gap-1.5 mt-0.5">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  wsConnected ? "bg-green-500" : "bg-amber-500"
+                }`}
+              />
+              <span className={wsConnected ? "text-green-700" : "text-gray-500"}>
+                {wsConnected
+                  ? "Live updates connected"
+                  : "Connecting to live updates..."}
+              </span>
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -165,6 +287,16 @@ const KitchenDashboard = () => {
             Tables & QR
           </button>
           <button
+            onClick={() => setSection("ANALYTICS")}
+            className={`px-4 py-1.5 text-sm font-semibold rounded-xl whitespace-nowrap transition cursor-pointer ${
+              section === "ANALYTICS"
+                ? "bg-gray-900 text-white"
+                : "bg-white text-gray-700 border border-gray-200 hover:bg-gray-100"
+            }`}
+          >
+            Analytics
+          </button>
+          <button
             onClick={() => setSection("SETTINGS")}
             className={`px-4 py-1.5 text-sm font-semibold rounded-xl whitespace-nowrap transition cursor-pointer ${
               section === "SETTINGS"
@@ -181,6 +313,8 @@ const KitchenDashboard = () => {
           <MenuManagement />
         ) : section === "TABLES" ? (
           <TableManagement />
+        ) : section === "ANALYTICS" ? (
+          <AnalyticsTab />
         ) : section === "SETTINGS" ? (
           <SettingsManagement />
         ) : (
