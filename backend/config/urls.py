@@ -21,6 +21,11 @@ from rest_framework_simplejwt.views import (
     TokenRefreshView, 
     )
 
+from django.http import JsonResponse
+
+def health_check(request):
+    return JsonResponse({"status": "ok"})
+
 urlpatterns = [
     path('admin/', admin.site.urls),
     
