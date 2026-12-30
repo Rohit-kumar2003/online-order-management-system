@@ -11,6 +11,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from bson import ObjectId
 from bson.errors import InvalidId
 from django.db import transaction
+from asgiref.sync import async_to_sync
 
 from core.models import (
     Restaurant,
@@ -26,7 +27,8 @@ from .models import (
     Bill, 
     Payment
     )
-
+from channels.layers import get_channel_layer
+from .serializers import OrderOutputSerializer
 
 def _quantize_money(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -192,6 +194,7 @@ def create_order_atomic(validated_data: dict, idempotency_key: str) -> tuple[Ord
             order=order,
             tax_breakdown_snapshot=tax_breakdown,
         )
+    broadcast_order_update(order, "ORDER_CREATED")
     return order, True
 
 ALLOWED_STATUS_TRANSITIONS = {
@@ -214,6 +217,7 @@ def update_order_status(order: Order, new_status: str) -> Order:
     
     order.status = new_status
     order.save(update_fields=["status", "updated_at"])
+    broadcast_order_update(order, "ORDER_UPDATED")
     return order
 
 # Cash_counter order as confirmed
@@ -233,6 +237,7 @@ def confirm_cash_payment(order: Order) -> Payment:
         )
         order.status = Order.Status.CONFIRMED
         order.save(update_fields=["status","updated_at"])
+    broadcast_order_update(order, "ORDER_UPDATED")
     return payment
 
 def get_admin_analytics(restaurant_id: str | None = None) -> dict:
@@ -240,74 +245,100 @@ def get_admin_analytics(restaurant_id: str | None = None) -> dict:
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week_start = today_start - timedelta(days=7)
     month_start = today_start.replace(day=1)
-    
+
     valid_statuses = [Order.Status.CONFIRMED, Order.Status.COMPLETED]
     base_qs = Order.objects.filter(status__in=valid_statuses)
     if restaurant_id:
         base_qs = base_qs.filter(restaurant_id=restaurant_id)
-        
+
     def summarize(qs):
         agg = qs.aggregate(
             total_orders=Count("id"),
             total_revenue=Sum("total_amount"),
         )
         return {
-            "orders":agg["total_orders"] or 0,
-            "revenue":str(agg["total_revenue"] or Decimal("0.00")),
+            "orders": agg["total_orders"] or 0,
+            "revenue": str(agg["total_revenue"] or Decimal("0.00")),
         }
-        
-    daily = summarize(base_qs.filter(created_at__gte = today_start))
+
+    daily = summarize(base_qs.filter(created_at__gte=today_start))
     weekly = summarize(base_qs.filter(created_at__gte=week_start))
     monthly = summarize(base_qs.filter(created_at__gte=month_start))
-    
+
+    monthly_qs = base_qs.filter(created_at__gte=month_start)
+
+    # Payment method breakdown
     payment_counts = (
-        base_qs.filter(created_at__gte=month_start)
+        monthly_qs
         .values("Payment_method")
         .annotate(count=Count("id"))
     )
-    
-    payment_breakdown = {"ONLINE":0, "CASH_COUNTER":0}
+    payment_breakdown = {"ONLINE": 0, "CASH_COUNTER": 0}
     for row in payment_counts:
         payment_breakdown[row["Payment_method"]] = row["count"]
-        
-        last_30_days = today_start - timedelta(days=30)
-        busiest_day_row = (
-            base_qs.filter(created_at__gte=last_30_days)
-            .annotate(day=TruncDate("created_at"))
-            .values("day")
-            .annotate(order_count=Count("id"))
-            .order_by("-order_count")
-            .first()
+
+    # Order mode breakdown (Dine-In vs Takeaway)
+    mode_counts = (
+        monthly_qs
+        .values("order_mode")
+        .annotate(
+            count=Count("id"),
+            revenue=Sum("total_amount"),
         )
-        busiest_day = None
-        if busiest_day_row:
-            busiest_day = {
-                "date": str(busiest_day_row["day"]),
-                "orders": busiest_day_row["order_count"],
+    )
+    order_mode_breakdown = {
+        "DINE_IN": {"orders": 0, "revenue": "0.00"},
+        "TAKEAWAY": {"orders": 0, "revenue": "0.00"},
+    }
+    for row in mode_counts:
+        mode = row["order_mode"]
+        if mode in order_mode_breakdown:
+            order_mode_breakdown[mode] = {
+                "orders": row["count"] or 0,
+                "revenue": str(row["revenue"] or Decimal("0.00")),
             }
-        top_dishes_qs = (
-            OrderItems.objects.filter(
-                order__in = base_qs.filter(created_at__gte=month_start)
-            )
-            .values("item_name_id")
-            .annotate(total_qty=Sum("quantity"))
-            .order_by("-total_qty")[:5]
-        )
-        top_dishes = [
-            {"dish_name": row["items_name_id"], "quantity_sold": row["total_qty"]}
-            for row in top_dishes_qs
-        ]
-        
-        return {
-            "daily_sales":daily,
-            "weekly_sales":weekly,
-            "monthly_sales":monthly,
-            "total_monthly_revenue": monthly["revenue"],
-            "payment_breakdown": payment_breakdown,
-            "busiest_day_last_30_days": busiest_day,
-            "top_dishes":top_dishes,
+
+    # Busiest day (last 30 days)
+    last_30_days = today_start - timedelta(days=30)
+    busiest_day_row = (
+        base_qs.filter(created_at__gte=last_30_days)
+        .annotate(day=TruncDate("created_at"))
+        .values("day")
+        .annotate(order_count=Count("id"))
+        .order_by("-order_count")
+        .first()
+    )
+    busiest_day = None
+    if busiest_day_row:
+        busiest_day = {
+            "date": str(busiest_day_row["day"]),
+            "orders": busiest_day_row["order_count"],
         }
-        
+
+    # Top dishes (this month)
+    top_dishes_qs = (
+        OrderItems.objects.filter(order__in=monthly_qs)
+        .values("item_name_id")
+        .annotate(total_qty=Sum("quantity"))
+        .order_by("-total_qty")[:5]
+    )
+    top_dishes = [
+        {"dish_name": row["item_name_id"], "quantity_sold": row["total_qty"]}
+        for row in top_dishes_qs
+    ]
+
+    return {
+        "daily_sales": daily,
+        "weekly_sales": weekly,
+        "monthly_sales": monthly,
+        "total_monthly_revenue": monthly["revenue"],
+        "payment_breakdown": payment_breakdown,
+        "order_mode_breakdown": order_mode_breakdown,
+        "busiest_day_last_30_days": busiest_day,
+        "top_dishes": top_dishes,
+    }
+    
+            
 def initiate_online_payment(order: Order) -> dict:
     if order.status != Order.Status.PAYMENT_PENDING:
         raise ValueError(
@@ -399,5 +430,21 @@ def verify_razorpay_payment(
         
         order.status = Order.Status.CONFIRMED
         order.save(update_fields=["status", "updated_at"])
-        
+    broadcast_order_update(order, "ORDER_UPDATED")      
     return payment
+
+def broadcast_order_update(order, event_type="ORDER_UPDATED"):
+    channel_layer = get_channel_layer()
+    if not channel_layer:
+        return
+    
+    async_to_sync(channel_layer.group_send)(
+        f"orders_{order.restaurant_id}",
+        {
+            "type": "order_event",
+            "payload" : {
+                "event" : event_type,
+                "order" : OrderOutputSerializer(order).data,
+            },
+        },
+    )

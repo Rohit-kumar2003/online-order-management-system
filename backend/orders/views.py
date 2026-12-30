@@ -6,8 +6,9 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from django.conf import settings
 
-from core.models import Restaurant
+from core.models import Restaurant, RestaurantPaymentConfig
 from .serializers import CreateOrderSerializer, OrderOutputSerializer
 from .models import (
     Order,
@@ -29,6 +30,8 @@ from .services import (
     initiate_online_payment,
     verify_razorpay_payment,
     )
+
+
 
 class CreateOrderView(APIView):
     permission_classes = [AllowAny]
@@ -299,12 +302,22 @@ class ResolveTableQRView(APIView):
                     "error":{"code":"INVALID_QR", "message":"Table QR not found or inactive"}
                 }, status=status.HTTP_404_NOT_FOUND,
             )
+        
+        payment_config = RestaurantPaymentConfig.objects.filter(
+            restaurant=table.restaurant, is_enabled=True
+        ).first()
+        online_enable = bool(
+            payment_config and payment_config.gateway != RestaurantPaymentConfig.Gateway.NONE
+        )
+        
+        
         return Response(
             {
                 "table_id":str(table.id),
                 "table_code":table.table_code,
                 "restaurant_id":str(table.restaurant.id),
                 "restaurant_name": table.restaurant.name,
+                "online_payment_enabled": online_enable,
             },
             status=status.HTTP_200_OK,
         )
@@ -320,8 +333,8 @@ class AdminTableQRImageView(APIView):
                     "error":{"code": "TABLE_NOT_FOUND", "message":"Table not found."}
                 }, status=status.HTTP_404_NOT_FOUND,
             )
-            
-        qr_url = f"http://10.220.2.55:5173/menu?table={table.qr_token}"
+        base_url = settings.FRONTEND_BASE_URL.rstrip("/")
+        qr_url = f"{base_url}/menu?table={table.qr_token}"
         
         img = qrcode.make(qr_url)
         buffer = io.BytesIO()
@@ -352,7 +365,7 @@ class InitiatePaymentView(APIView):
             .first()
         )
         
-        if not Order:
+        if not order:
             return Response(
                 {
                     "error":{"code":"ORDER_NOT_FOUND", "message":"Order not found"}

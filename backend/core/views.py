@@ -96,7 +96,7 @@ class AdminRestaurantSettingsView(APIView):
                     "error":{"code":"VALIDATION_ERROR", "message":"Invalid GST rate."}
                 }, status=status.HTTP_400_BAD_REQUEST,
             )
-        if gst_rate < Decimal("0") or gst_rate > Decimal("28"):
+        if gst_rate < Decimal("0") or gst_rate > Decimal("50"):
             return Response(
                 {
                     "error":{"code":"VALIDATION_ERROR", "message":"GST rate must be between 0 and 28."}

@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from core.cache import MENU_CACHE_TTL, invalidate_menu_caches, menu_cache_key
-from core.models import Restaurant
+from core.models import Restaurant, RestaurantPaymentConfig
 from core.mongo import menu_collection
 from orders.models import DiningTable
 from .serializers import MenuItemSerializer, StockToggleSerializer
@@ -86,12 +86,21 @@ class PublicMenuView(APIView):
             q = search.lower()
             items = [i for i in items if q in i.get("name", "").lower()]
         
+        payment_config = RestaurantPaymentConfig.objects.filter(
+            restaurant=restaurant, is_enabled=True
+        ).first()
+        online_payment_enabled = bool(
+            payment_config
+            and payment_config.gateway != RestaurantPaymentConfig.Gateway.NONE
+        )
+        
         return Response(
             {
                 "restaurant":{
                     "id": str(restaurant.id), 
                     "name":restaurant.name,
                     "gst_rate": float(restaurant.gst_rate or 0),
+                    "online_payment_enabled": online_payment_enabled,
                     },
                 "table":table_info,
                 "items":items
