@@ -32,6 +32,7 @@ urlpatterns = [
     #admin JWT auth
     path("api/v1/admin/auth/login/", TokenObtainPairView.as_view(), name="token_obtain_pair"),
     path("api/v1/admin/auth/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
+    path("health/", health_check),
     path("api/v1/", include("core.urls")),
     path("api/v1/", include("menu.urls")),
     path("api/v1/", include("orders.urls")),
